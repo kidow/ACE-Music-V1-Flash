@@ -1184,10 +1184,14 @@ function showModelReadiness(info) {
     part.append(text);
     return part;
   }));
-  $("model-chip").dataset.state=readiness;
-  $("model-state").textContent=t("model."+readiness);
+  const residency=modelReady && info.residency;
+  const label=residency==="sleeping" ? (language==="ko" ? "절전 중 · 생성 시 자동 시작" : "Asleep · Auto-start on generate")
+    : residency==="loading" ? (language==="ko" ? "모델 로딩 중" : "Loading models")
+    : t("model."+readiness);
+  $("model-chip").dataset.state=residency==="sleeping"?"cold":residency==="loading"?"warming":readiness;
+  $("model-state").textContent=label;
   // In a narrow window the chip is only its lamp: the state is still there on hover.
-  $("model-chip").querySelector("summary").title=t("model."+readiness);
+  $("model-chip").querySelector("summary").title=label;
   $("model-controls").hidden=!info.can_initialize;
   if(info.sampling_defaults && !samplingDefaults) { samplingDefaults=info.sampling_defaults; fillSampling(samplingDefaults); }
   const guidance=document.querySelector('input[name="cfg_scale"]');
@@ -1231,6 +1235,18 @@ setupProfile(api, async () => {
   showModelReadiness(info);
   if (info.readiness === "profiling") void waitForModel();
 });
+
+// Checking service state must never load the model or reset its idle timer.
+async function refreshResidency() {
+  if (document.hidden || mode!=="live" || !modelReady) return;
+  try {
+    const info=await (await api("/api/info")).json();
+    if (modelReady && info.readiness==="ready" && info.residency!==lastInfo?.residency)
+      showModelReadiness(info);
+  } catch { /* Service may be restarting. */ }
+}
+setInterval(refreshResidency, 5000);
+document.addEventListener("visibilitychange",refreshResidency);
 
 async function waitForModel() {
   while(!modelReady) {

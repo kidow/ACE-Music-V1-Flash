@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer, current_thread
 from time import perf_counter
 
 import numpy as np
@@ -179,6 +179,8 @@ class Executor:
         self.thread = None
         self.lock = Lock()
         self.media_lock = Lock()
+        self.idle_timer = None
+        self.sleeping = False
         self.warmup_started = perf_counter()
         self.warmup_finished = None
         self.info = {
@@ -195,6 +197,51 @@ class Executor:
             "can_initialize": False,
             "dit_window_frames": WINDOW_FRAMES if args.fixed_window else None,
         }
+
+    def cancel_idle_locked(self):
+        if self.idle_timer is not None:
+            self.idle_timer.cancel()
+            self.idle_timer = None
+
+    def arm_idle(self):
+        with self.lock:
+            self.cancel_idle_locked()
+            if self.shutting_down.is_set() or self.executions or self.info["readiness"] != "ready":
+                return
+            self.idle_timer = Timer(300, self.release_idle_workers)
+            self.idle_timer.daemon = True
+            self.idle_timer.start()
+
+    def residency(self, state):
+        self.publish(dict(version=PROTOCOL, kind="residency", data=state))
+
+    def release_idle_workers(self):
+        with self.lock:
+            # A cancelled timer may already be waiting for this lock.
+            if self.idle_timer is not current_thread() or self.executions or self.shutting_down.is_set():
+                return
+            self.idle_timer = None
+            self.pipeline.stop(*self.pipeline.workers)
+            self.sleeping = True
+            self.residency("sleeping")
+            log.info("Released idle model workers after 300 seconds")
+
+    def restore_workers(self):
+        if not self.sleeping:
+            return
+        self.residency("loading")
+        try:
+            self.pipeline.start("lm")
+            if not self.pipeline.staged:
+                self.pipeline.start("dit", "decoder")
+            for worker in dict.fromkeys(self.pipeline.workers.values()):
+                worker.wait_ready()
+        except Exception:
+            self.pipeline.stop(*self.pipeline.workers)
+            self.residency("sleeping")
+            raise
+        self.sleeping = False
+        self.residency("loaded")
 
     def report_hardware(self):
         """Publish best-effort device facts independently from model readiness."""
@@ -254,7 +301,9 @@ class Executor:
                 self.pipeline.warmup = False
             self.executions = {}
             self.warmup_finished = perf_counter()
+            self.sleeping = False
             self.publish(dict(version=PROTOCOL, kind="capabilities", data=self.capabilities()))
+            self.arm_idle()
             if warm is not None:
                 self.publish(
                     dict(
@@ -304,7 +353,7 @@ class Executor:
 
     def capabilities(self):
         """Read current worker metadata without owning HTTP or service task state."""
-        if self.pipeline is not None:
+        if self.pipeline is not None and not self.sleeping:
             try:
                 self.refresh_info()
             except (FileNotFoundError, KeyError, ValueError):
@@ -382,6 +431,7 @@ class Executor:
             "assignment: {} song(s), seeds {}", len(sessions), [session.options.get("seed") for session in sessions]
         )
         try:
+            self.restore_workers()
             if len(sessions) > 1:
                 self.pipeline.run_group(sessions)
             else:
@@ -399,6 +449,7 @@ class Executor:
                     session.fact("finished", outcome=session.status)
                     session.finished = True
             # The whole batch has drained, including model reader threads.
+            self.arm_idle()
             self.publish(dict(version=PROTOCOL, kind="idle"))
 
     def handle(self, op, data):
@@ -435,7 +486,13 @@ class Executor:
         if op == "retake":
             return self.retake(data)
         if op == "initialize":
-            return self.initialize(data)
+            with self.lock:
+                self.cancel_idle_locked()
+            try:
+                self.restore_workers()
+                return self.initialize(data)
+            finally:
+                self.arm_idle()
         if op in ("profile_options", "profile_validate"):
             from .profile.selection import catalog, validate
 
@@ -466,6 +523,7 @@ class Executor:
                 session.cancelled.clear()
                 if spec.get("cancel"):
                     session.cancelled.set()
+            self.cancel_idle_locked()
             self.executions = {s.id: s for s in sessions}
             self.thread = Thread(target=self.execute, args=(sessions,))
             self.thread.start()
@@ -581,6 +639,8 @@ class Executor:
         """Lend an idle device to the isolated measurement process, then restore its models."""
         if self.thread:
             self.thread.join()
+        with self.lock:
+            self.cancel_idle_locked()
         folder = self.root.parent / "profiles" / run_id
         marker = folder / "cancel"
         self.profile_cancel = marker
@@ -737,7 +797,9 @@ class Executor:
         raise ValueError(f"Unknown engine operation: {op}")
 
     def close(self):
+        self.shutting_down.set()
         with self.lock:
+            self.cancel_idle_locked()
             for session in self.executions.values():
                 session.request_cancel()
         if self.thread:

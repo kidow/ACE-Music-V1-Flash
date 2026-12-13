@@ -68,6 +68,7 @@ impl App {
     fn fact(&self, fact: Value) {
         match fact["kind"].as_str().unwrap_or("") {
             "hardware" => *self.hardware.lock().unwrap() = fact["data"].clone(),
+            "residency" => self.info.lock().unwrap()["residency"] = fact["data"].clone(),
             "model_warmup" => {
                 let data = &fact["data"];
                 if let Some(component @ ("lm" | "dit" | "decoder")) = data["component"].as_str() {
